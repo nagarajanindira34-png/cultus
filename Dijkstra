@@ -1,0 +1,343 @@
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+
+// --------------------------------------------------------------------------------
+// 1. Core Data Structures
+// --------------------------------------------------------------------------------
+
+/**
+ * Represents an edge in the graph.
+ */
+class Edge {
+    final int target;
+    final int weight;
+
+    public Edge(int target, int weight) {
+        this.target = target;
+        this.weight = weight;
+    }
+}
+
+/**
+ * Represents a node's state for the Priority Queue.
+ */
+class NodeState {
+    final int nodeId;
+    final long distance;
+
+    public NodeState(int nodeId, long distance) {
+        this.nodeId = nodeId;
+        this.distance = distance;
+    }
+}
+
+/**
+ * Utility class to hold the graph structure (Adjacency List).
+ */
+class Graph {
+    final int numNodes;
+    // Map: NodeId -> List of Edges (target, weight)
+    final Map<Integer, List<Edge>> adj;
+
+    public Graph(int numNodes) {
+        this.numNodes = numNodes;
+        // Using ConcurrentHashMap for the adjacency list header helps with thread safety 
+        // if the graph structure itself needed modification, though here it's read-only.
+        this.adj = new ConcurrentHashMap<>(numNodes);
+        for (int i = 0; i < numNodes; i++) {
+            adj.put(i, new LinkedList<>());
+        }
+    }
+
+    public void addEdge(int source, int target, int weight) {
+        // Since graph generation is sequential, standard list is fine.
+        adj.get(source).add(new Edge(target, weight));
+    }
+}
+
+// --------------------------------------------------------------------------------
+// 2. Sequential Dijkstra's Algorithm (Baseline)
+// --------------------------------------------------------------------------------
+
+class SequentialDijkstra {
+    public static Map<Integer, Long> findShortestPaths(Graph graph, int startNode) {
+        Map<Integer, Long> distances = new HashMap<>();
+        
+        PriorityQueue<NodeState> pq = new PriorityQueue<>(
+            Comparator.comparingLong(s -> s.distance)
+        );
+
+        // Initialization
+        for (int i = 0; i < graph.numNodes; i++) {
+            distances.put(i, Long.MAX_VALUE);
+        }
+
+        distances.put(startNode, 0L);
+        pq.add(new NodeState(startNode, 0));
+
+        // Main loop
+        while (!pq.isEmpty()) {
+            NodeState current = pq.poll();
+            int u = current.nodeId;
+            long distU = current.distance;
+
+            // Skip stale entries
+            if (distU > distances.get(u)) {
+                continue;
+            }
+
+            // Relaxation step
+            List<Edge> neighbors = graph.adj.get(u);
+            if (neighbors != null) {
+                for (Edge edge : neighbors) {
+                    int v = edge.target;
+                    long newDist = distU + edge.weight;
+                    
+                    if (newDist < distances.get(v)) {
+                        distances.put(v, newDist);
+                        pq.add(new NodeState(v, newDist));
+                    }
+                }
+            }
+        }
+
+        return distances;
+    }
+}
+
+// --------------------------------------------------------------------------------
+// 3. Concurrent Dijkstra's Algorithm (CORRECTED SYNCHRONIZATION)
+// --------------------------------------------------------------------------------
+
+class ConcurrentDijkstra {
+    // Shared structure for thread-safe distance updates
+    static class ConcurrentDistance {
+        final ConcurrentMap<Integer, Long> distances;
+        // Lock array for fine-grained locking on distance updates
+        final Lock[] locks; 
+
+        public ConcurrentDistance(int numNodes) {
+            this.distances = new ConcurrentHashMap<>(numNodes);
+            this.locks = new ReentrantLock[numNodes];
+            for (int i = 0; i < numNodes; i++) {
+                distances.put(i, Long.MAX_VALUE); 
+                locks[i] = new ReentrantLock();
+            }
+        }
+    }
+
+    public static Map<Integer, Long> findShortestPaths(Graph graph, int startNode) throws InterruptedException, ExecutionException {
+        int numNodes = graph.numNodes;
+        // Use a fixed thread pool for parallel relaxation. 
+        // Maximize utilization of available hardware threads.
+        int numThreads = Runtime.getRuntime().availableProcessors();
+        ExecutorService executor = Executors.newFixedThreadPool(numThreads);
+        
+        // Shared, thread-safe distance map and locks
+        ConcurrentDistance concurrentDistances = new ConcurrentDistance(numNodes);
+
+        // Priority Queue and its lock.
+        PriorityQueue<NodeState> pq = new PriorityQueue<>(
+            Comparator.comparingLong(s -> s.distance)
+        );
+        Lock pqLock = new ReentrantLock(); // Lock protecting the priority queue
+        
+        // Tracking active tasks is critical for correct termination.
+        // It counts tasks that have been submitted but haven't finished relaxation yet.
+        AtomicInteger activeTasksCounter = new AtomicInteger(0); 
+
+        // Initialization
+        concurrentDistances.distances.put(startNode, 0L);
+        pqLock.lock();
+        try {
+             pq.add(new NodeState(startNode, 0));
+        } finally {
+            pqLock.unlock();
+        }
+        
+        // Loop runs until no nodes are left to process AND all submitted tasks are done.
+        while (true) {
+            NodeState current = null;
+            
+            // CRITICAL SECTION: PQ Poll
+            pqLock.lock();
+            try {
+                current = pq.poll();
+            } finally {
+                pqLock.unlock();
+            }
+
+            if (current == null) {
+                // If PQ is empty, check if any tasks are still running/pending
+                if (activeTasksCounter.get() == 0) {
+                    break; // PQ is empty AND all workers are done. Algorithm terminates.
+                }
+                // If the PQ is empty but workers are running, we yield to let them finish
+                // and potentially add new nodes to the PQ.
+                Thread.yield();
+                continue;
+            }
+
+            int u = current.nodeId;
+            long distU = current.distance;
+            
+            // Optimization: Skip stale entries
+            if (distU > concurrentDistances.distances.getOrDefault(u, Long.MAX_VALUE)) {
+                continue;
+            }
+
+            // Parallel Relaxation Submission
+            List<Edge> neighbors = graph.adj.get(u);
+            if (neighbors != null) {
+                for (Edge edge : neighbors) {
+                    activeTasksCounter.incrementAndGet(); // Task is starting
+                    executor.submit(() -> {
+                        try {
+                            int v = edge.target;
+                            long newDist = distU + edge.weight;
+
+                            // SYNCHRONIZATION POINT 1: Fine-grained lock on the target node's distance
+                            Lock targetLock = concurrentDistances.locks[v];
+                            targetLock.lock(); 
+                            try {
+                                // Check for distance update (Relaxation)
+                                if (newDist < concurrentDistances.distances.get(v)) {
+                                    concurrentDistances.distances.put(v, newDist);
+                                    
+                                    // SYNCHRONIZATION POINT 2: Lock the PQ to add the new entry
+                                    pqLock.lock(); 
+                                    try {
+                                        pq.add(new NodeState(v, newDist));
+                                    } finally {
+                                        pqLock.unlock();
+                                    }
+                                }
+                            } finally {
+                                targetLock.unlock();
+                            }
+                        } finally {
+                            activeTasksCounter.decrementAndGet(); // Task is finished
+                        }
+                    });
+                }
+            }
+        }
+        
+        // Cleanup the executor after successful termination
+        executor.shutdown();
+        executor.awaitTermination(60, TimeUnit.SECONDS); // Ensure graceful shutdown
+
+        return concurrentDistances.distances;
+    }
+}
+
+// --------------------------------------------------------------------------------
+// 4. Graph Generation Utility
+// --------------------------------------------------------------------------------
+
+class GraphGenerator {
+    /**
+     * Generates a random, directed, weighted graph.
+     * @param numNodes The total number of nodes (V).
+     * @param density The percentage of possible edges (E/V^2).
+     * @param maxWeight The maximum weight for an edge.
+     * @return The generated Graph object.
+     */
+    public static Graph generateRandomGraph(int numNodes, double density, int maxWeight) {
+        Graph graph = new Graph(numNodes);
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        int edgesAdded = 0;
+
+        for (int i = 0; i < numNodes; i++) {
+            for (int j = 0; j < numNodes; j++) {
+                if (i != j && random.nextDouble() < density) { 
+                    int weight = random.nextInt(1, maxWeight + 1);
+                    graph.addEdge(i, j, weight);
+                    edgesAdded++;
+                }
+            }
+        }
+        
+        System.out.println(String.format("Generated Graph: %d Nodes, %d Edges.", numNodes, edgesAdded));
+        return graph;
+    }
+}
+
+// --------------------------------------------------------------------------------
+// 5. Benchmarking Harness
+// --------------------------------------------------------------------------------
+
+/**
+ * Main Benchmarking Harness to compare Sequential and Concurrent implementations.
+ */
+public class DijkstraBenchmarker {
+
+    private static final int NUM_NODES = 10000;
+    // Test varying densities: Sparse, Medium, Dense
+    private static final double[] DENSITIES = {0.0005, 0.005, 0.05}; 
+    private static final int MAX_WEIGHT = 1000;
+    private static final int START_NODE = 0;
+
+    public static void main(String[] args) {
+        // Print available threads, correcting the manual input of 1
+        System.out.println("--- Advanced Concurrent Dijkstra Benchmarking ---");
+        System.out.println(String.format("Total Nodes: %d", NUM_NODES));
+        System.out.println(String.format("Available Threads (for Concurrent): %d", Runtime.getRuntime().availableProcessors()));
+        System.out.println("---------------------------------------");
+        
+        // --- MEMORY FIX ADVICE ---
+        // For the densest graph (5M edges), you must increase the Java Heap Space.
+        // Run the program using: java -Xmx4g DijkstraBenchmarker 
+        // (4g is a suggestion; adjust based on available RAM)
+        
+        for (double density : DENSITIES) {
+            System.out.println(String.format("\n>> BENCHMARKING DENSITY: %.4f (%.2f%%)", density, density * 100));
+
+            // Generate Graph
+            Graph graph = GraphGenerator.generateRandomGraph(NUM_NODES, density, MAX_WEIGHT);
+            
+            // --- 1. Sequential Benchmark ---
+            long seqStartTime = System.nanoTime();
+            Map<Integer, Long> seqResult = SequentialDijkstra.findShortestPaths(graph, START_NODE);
+            long seqEndTime = System.nanoTime();
+            long seqTimeMs = (seqEndTime - seqStartTime) / 1_000_000;
+            System.out.println(String.format("Sequential Time: %d ms", seqTimeMs));
+
+            // --- 2. Concurrent Benchmark ---
+            long conStartTime = System.nanoTime();
+            Map<Integer, Long> conResult = Map.of();
+            try {
+                conResult = ConcurrentDijkstra.findShortestPaths(graph, START_NODE);
+            } catch (InterruptedException | ExecutionException e) {
+                System.err.println("Concurrent run failed: " + e.getMessage());
+                e.printStackTrace();
+                continue;
+            }
+            long conEndTime = System.nanoTime();
+            long conTimeMs = (conEndTime - conStartTime) / 1_000_000;
+            System.out.println(String.format("Concurrent Time: %d ms", conTimeMs));
+            
+            // --- Verification ---
+            boolean resultsMatch = true;
+            // Verifying all nodes would be too slow, check a large sample or key nodes
+            for (int i = 0; i < NUM_NODES; i++) {
+                if (!seqResult.get(i).equals(conResult.get(i))) {
+                    resultsMatch = false;
+                    System.err.println(String.format("Mismatch at node %d: Seq=%d, Con=%d", i, seqResult.get(i), conResult.get(i)));
+                    break;
+                }
+            }
+            
+            if (!resultsMatch) {
+                System.err.println("\n!!! ERROR: Sequential and Concurrent results DO NOT MATCH. Check synchronization logic.");
+            } else {
+                // --- Speedup Calculation ---
+                double speedup = (double) seqTimeMs / conTimeMs;
+                System.out.println(String.format("**Speedup Factor**: %.2fX", speedup));
+            }
+        }
+    }
+}
